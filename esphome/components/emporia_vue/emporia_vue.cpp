@@ -2,6 +2,8 @@
 #include "esphome/core/hal.h"
 #include "esphome/core/log.h"
 
+#include <esp_heap_caps.h>
+
 #include <cmath>
 #include <cstring>
 
@@ -96,10 +98,12 @@ void EmporiaVueComponent::cycle_capture_poll_() {
     if (cc->pending_pos_ >= cc->pending_count_) {
       cc->pending_count_ = 0;
       cc->pending_pos_ = 0;
-      if (!cc->analyzer_.capturing())
-        cc->analyzer_.release_trace();
+      this->cycle_capture_release_trace_if_done_();
     }
   }
+
+  // and to on_trace_part, one part per interval
+  this->cycle_capture_send_trace_part_(now);
 
   if (now - cc->last_poll_ < cc->poll_interval_ms_)
     return;
@@ -330,15 +334,98 @@ void EmporiaVueComponent::cycle_capture_publish_start_() {
   pub(cc->start_clipped_sensor_, sm.clipped_mask ? 1.0f : 0.0f);
   pub(cc->start_count_sensor_, (float) sm.number);
 
-  if (cc->has_start_callback_)
-    cc->start_callback_.call(cc->analyzer_.summary_json(), cc->analyzer_.trace_csv());
+  if (cc->has_start_callback_) {
+    // The CSV trace is one block of about 72 bytes per cycle (~25-30 kB), and the automation copies it a
+    // few times. A failed allocation aborts the ESP32, so it is only handed over when the heap allows it.
+    std::string trace;
+    if (cc->event_trace_) {
+      const size_t need = cc->analyzer_.trace_line_count() * 72 + 64;
+      const size_t largest = heap_caps_get_largest_free_block(MALLOC_CAP_8BIT);
+      if (largest >= need * 5) {
+        trace = cc->analyzer_.trace_csv();
+      } else {
+        ESP_LOGW(TAG, "Start %u: trace not passed to on_start_captured: it needs %u bytes several times over, the "
+                      "largest free block is %u bytes. Use on_trace_part instead.",
+                 (unsigned) sm.number, (unsigned) need, (unsigned) largest);
+      }
+    }
+    cc->start_callback_.call(cc->analyzer_.summary_json(), trace);
+  }
+  ESP_LOGD(TAG, "Start %u: heap free %u bytes, largest free block %u bytes", (unsigned) sm.number,
+           (unsigned) heap_caps_get_free_size(MALLOC_CAP_8BIT),
+           (unsigned) heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
   if (cc->log_trace_) {
     cc->pending_pos_ = 0;
     cc->pending_count_ = cc->analyzer_.trace_line_count();
     cc->pending_number_ = sm.number;
-  } else {
-    cc->analyzer_.release_trace();
   }
+  if (cc->has_trace_part_callback_ && cc->analyzer_.trace_line_count() > 0) {
+    if (cc->part_count_ > 0)
+      ESP_LOGW(TAG, "Start %u: parts %u..%u of the trace of start %u were not sent yet and are dropped",
+               (unsigned) sm.number, (unsigned) cc->part_next_ + 1, (unsigned) cc->part_count_,
+               (unsigned) cc->part_start_number_);
+    cc->part_total_lines_ = cc->analyzer_.trace_line_count();
+    cc->part_count_ = trace_part_count(cc->part_total_lines_, cc->part_lines_);
+    cc->part_next_ = 0;
+    cc->part_start_number_ = sm.number;
+    cc->part_last_ms_ = millis() - cc->part_interval_ms_;  // first part in the next loop
+    cc->part_wait_since_ = 0;
+  }
+  this->cycle_capture_release_trace_if_done_();
+}
+
+void EmporiaVueComponent::cycle_capture_release_trace_if_done_() {
+  auto *cc = this->cycle_capture_;
+  if (cc->pending_count_ == 0 && cc->part_count_ == 0 && !cc->analyzer_.capturing())
+    cc->analyzer_.release_trace();
+}
+
+void EmporiaVueComponent::cycle_capture_send_trace_part_(uint32_t now) {
+  auto *cc = this->cycle_capture_;
+  if (cc->part_count_ == 0 || now - cc->part_last_ms_ < cc->part_interval_ms_)
+    return;
+  size_t begin, end;
+  trace_part_range(cc->part_total_lines_, cc->part_lines_, cc->part_next_, &begin, &end);
+  const unsigned part = cc->part_next_ + 1;
+  const unsigned parts = cc->part_count_;
+
+  // Same rule as event_trace: the automation copies the text a few times, and a failed allocation
+  // aborts the ESP32. Wait up to 5 s for memory, then send a placeholder line instead.
+  std::string text;
+  const size_t need = (end - begin) * 72 + 64;
+  const size_t largest = heap_caps_get_largest_free_block(MALLOC_CAP_8BIT);
+  if (largest < need * 5) {
+    if (cc->part_wait_since_ == 0)
+      cc->part_wait_since_ = now | 1;
+    if (now - cc->part_wait_since_ < 5000)
+      return;
+    ESP_LOGW(TAG, "Start %u: trace part %u of %u not sent, it needs %u bytes several times over and the largest free "
+                  "block is %u bytes",
+             (unsigned) cc->part_start_number_, part, parts, (unsigned) need, (unsigned) largest);
+    char buf[80];
+    snprintf(buf, sizeof(buf), "# part %u of %u not sent: not enough free memory", part, parts);
+    text = buf;
+  } else {
+    text.reserve(need);
+    for (size_t k = begin; k < end; k++) {
+      if (k > begin)
+        text += '\n';
+      text += cc->analyzer_.trace_line(k);
+    }
+  }
+  cc->part_wait_since_ = 0;
+  cc->part_last_ms_ = now;
+  cc->part_next_++;
+  const uint32_t start = cc->part_start_number_;
+  if (cc->part_next_ >= cc->part_count_) {
+    cc->part_count_ = 0;
+    cc->part_next_ = 0;
+    ESP_LOGD(TAG, "Start %u: trace sent in %u parts", (unsigned) start, parts);
+  }
+  cc->trace_part_callback_.call(text, (int) part, (int) parts, (int) start);
+  text.clear();
+  text.shrink_to_fit();
+  this->cycle_capture_release_trace_if_done_();
 }
 
 void EmporiaVueComponent::update() {

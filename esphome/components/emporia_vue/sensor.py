@@ -49,6 +49,10 @@ CONF_AUX_CURRENT_MULTIPLIER = "aux_current_multiplier"
 CONF_AUX_INPUTS = "aux_inputs"
 CONF_LOG_TRACE = "log_trace"
 CONF_ON_START_CAPTURED = "on_start_captured"
+CONF_EVENT_TRACE = "event_trace"
+CONF_ON_TRACE_PART = "on_trace_part"
+CONF_TRACE_PART_LINES = "trace_part_lines"
+CONF_TRACE_PART_INTERVAL = "trace_part_interval"
 CONF_FRAME_RATE = "frame_rate"
 
 CODEOWNERS = ["@flaviut", "@Maelstrom96", "@krconv"]
@@ -71,6 +75,10 @@ CycleCaptureConfig = emporia_vue_ns.class_("CycleCaptureConfig")
 EmporiaVueStartCapturedTrigger = emporia_vue_ns.class_(
     "EmporiaVueStartCapturedTrigger",
     automation.Trigger.template(cg.std_string, cg.std_string),
+)
+EmporiaVueTracePartTrigger = emporia_vue_ns.class_(
+    "EmporiaVueTracePartTrigger",
+    automation.Trigger.template(cg.std_string, cg.int_, cg.int_, cg.int_),
 )
 
 
@@ -292,6 +300,23 @@ CYCLE_CAPTURE_SCHEMA = cv.Schema(
             cv.ensure_list(cv.int_range(min=1, max=16)), cv.Length(max=2)
         ),
         cv.Optional(CONF_LOG_TRACE, default=True): cv.boolean,
+        # Pass the CSV trace (about 25-30 kB) to on_start_captured as `trace`. Off: `trace` is empty.
+        # The automation copies it a few times, so it is only handed over when the heap allows it;
+        # a failed allocation aborts the ESP32. Use on_trace_part instead.
+        cv.Optional(CONF_EVENT_TRACE, default=False): cv.boolean,
+        # The trace in parts small enough for the heap, one part per interval.
+        # Variables: trace (CSV lines, part 1 starts with the header), part, parts, start
+        cv.Optional(CONF_ON_TRACE_PART): automation.validate_automation(
+            {
+                cv.GenerateID(CONF_TRIGGER_ID): cv.declare_id(
+                    EmporiaVueTracePartTrigger
+                ),
+            }
+        ),
+        cv.Optional(CONF_TRACE_PART_LINES, default=48): cv.int_range(min=2, max=200),
+        cv.Optional(
+            CONF_TRACE_PART_INTERVAL, default="250ms"
+        ): cv.positive_time_period_milliseconds,
         # SAMD09 ADC frames per second. Leave out to measure it against the ESP32 clock.
         cv.Optional(CONF_FRAME_RATE): cv.float_range(min=20000, max=32000),
         cv.Optional(CONF_ON_START_CAPTURED): automation.validate_automation(
@@ -399,6 +424,9 @@ async def to_code(config):
             # input "1".."16" is index 3..18 in the SAMD09 packet
             cg.add(cc.set_aux_input(i, aux + 2))
         cg.add(cc.set_log_trace(cc_conf[CONF_LOG_TRACE]))
+        cg.add(cc.set_event_trace(cc_conf[CONF_EVENT_TRACE]))
+        cg.add(cc.set_trace_part_lines(cc_conf[CONF_TRACE_PART_LINES]))
+        cg.add(cc.set_trace_part_interval(cc_conf[CONF_TRACE_PART_INTERVAL]))
         if CONF_FRAME_RATE in cc_conf:
             cg.add(cc.set_frame_rate(cc_conf[CONF_FRAME_RATE]))
         for key, (setter, _) in CYCLE_CAPTURE_SENSORS.items():
@@ -410,6 +438,18 @@ async def to_code(config):
             await automation.build_automation(
                 trigger,
                 [(cg.std_string, "summary"), (cg.std_string, "trace")],
+                trigger_conf,
+            )
+        for trigger_conf in cc_conf.get(CONF_ON_TRACE_PART, []):
+            trigger = cg.new_Pvariable(trigger_conf[CONF_TRIGGER_ID], cc)
+            await automation.build_automation(
+                trigger,
+                [
+                    (cg.std_string, "trace"),
+                    (cg.int_, "part"),
+                    (cg.int_, "parts"),
+                    (cg.int_, "start"),
+                ],
                 trigger_conf,
             )
         cg.add(var.set_cycle_capture(cc))

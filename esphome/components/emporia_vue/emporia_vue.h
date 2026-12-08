@@ -61,6 +61,8 @@ class EmporiaVueComponent : public PollingComponent, public i2c::I2CDevice {
  protected:
   void cycle_capture_poll_();
   void cycle_capture_publish_start_();
+  void cycle_capture_send_trace_part_(uint32_t now);
+  void cycle_capture_release_trace_if_done_();
   float cycle_capture_us_per_cpu_cycle_() const;
 
   uint8_t last_sequence_num_ = 0;
@@ -164,6 +166,11 @@ class CycleCaptureConfig {
   void set_aux_current_multiplier(float m) { this->aux_multiplier_ = m; }
   void set_aux_input(uint8_t index, uint8_t port) { this->aux_port_[index] = port; }
   void set_log_trace(bool log_trace) { this->log_trace_ = log_trace; }
+  // Pass the whole CSV trace to on_start_captured (only when the heap allows it). Off: `trace` is empty.
+  void set_event_trace(bool event_trace) { this->event_trace_ = event_trace; }
+  // on_trace_part: the trace in parts of this many lines, one part per interval
+  void set_trace_part_lines(uint32_t n) { this->part_lines_ = n < 2 ? 2 : n; }
+  void set_trace_part_interval(uint32_t ms) { this->part_interval_ms_ = ms; }
   // Fixed SAMD09 ADC frame rate. Default 0 = measure it against the ESP32 clock.
   void set_frame_rate(float fr) { this->fixed_frame_rate_ = fr; }
 
@@ -189,6 +196,10 @@ class CycleCaptureConfig {
   void add_on_start_callback(std::function<void(std::string, std::string)> &&callback) {
     this->start_callback_.add(std::move(callback));
     this->has_start_callback_ = true;
+  }
+  void add_on_trace_part_callback(std::function<void(std::string, int, int, int)> &&callback) {
+    this->trace_part_callback_.add(std::move(callback));
+    this->has_trace_part_callback_ = true;
   }
 
  protected:
@@ -222,6 +233,18 @@ class CycleCaptureConfig {
 
   CallbackManager<void(std::string, std::string)> start_callback_;
   bool has_start_callback_{false};
+  bool event_trace_{false};
+  CallbackManager<void(std::string, int, int, int)> trace_part_callback_;
+  bool has_trace_part_callback_{false};
+  uint32_t part_lines_{48};
+  uint32_t part_interval_ms_{250};
+  // trace parts still to send (part_count_ 0 = nothing pending)
+  uint32_t part_next_{0};  // 0-based
+  uint32_t part_count_{0};
+  uint32_t part_total_lines_{0};
+  uint32_t part_start_number_{0};
+  uint32_t part_last_ms_{0};
+  uint32_t part_wait_since_{0};  // 0 = not waiting for memory
 
   // runtime state
   bool initialized_{false};

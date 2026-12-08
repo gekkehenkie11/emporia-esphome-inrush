@@ -65,6 +65,31 @@ struct CycleStatus {
 
 CycleStatus parse_cycle_status(const uint8_t *buf, size_t len);
 
+// Splitting a trace of `lines` lines (header included) into parts of `per_part` lines, so a part fits
+// in a tight heap. The last part takes the rest; a rest of a single line goes into the part before it.
+inline size_t trace_part_count(size_t lines, size_t per_part) {
+  if (lines == 0)
+    return 0;
+  if (per_part < 2)
+    per_part = 2;
+  size_t parts = (lines + per_part - 1) / per_part;
+  if (parts > 1 && lines - (parts - 1) * per_part < 2)
+    parts--;
+  return parts;
+}
+// Lines [*begin, *end) of part `part` (0-based)
+inline void trace_part_range(size_t lines, size_t per_part, size_t part, size_t *begin, size_t *end) {
+  if (per_part < 2)
+    per_part = 2;
+  const size_t parts = trace_part_count(lines, per_part);
+  *begin = part * per_part;
+  *end = part + 1 >= parts ? lines : *begin + per_part;
+  if (*begin > lines)
+    *begin = lines;
+  if (*end > lines)
+    *end = lines;
+}
+
 // Scaling from firmware units to A / V. Same constants as the regular 0.5 s sensors.
 struct CycleScaling {
   float current_per_raw[3]{0, 0, 0};  // by internal mains index (= SensorReading.current index)
