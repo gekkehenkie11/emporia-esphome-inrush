@@ -77,14 +77,25 @@ sensor:
               summary: !lambda 'return summary;'
 ```
 
-`summary` is a JSON string, `trace` a CSV string with one line per cycle (about 25 kB for a 5 s trace).
-The summary fits easily in a Home Assistant event. For the full trace use MQTT, for example:
+`summary` is a JSON string. `trace` is empty unless `event_trace: true`: the whole CSV trace is about
+25-30 kB, the automation copies it a few times, and on a Vue 2 a failed allocation aborts the ESP32
+(`Reason: Abort` in `operator new`, called from `HomeAssistantServiceCallAction`). With `event_trace: true`
+it is only passed when the largest free heap block is at least 5x its size.
+
+For the full trace use `on_trace_part`: the trace in parts of `trace_part_lines` lines (48 by default,
+about 3.5 kB), one part per `trace_part_interval`. Part 1 starts with the header line. Each part checks
+the heap first; if there is not enough room for 5 s, a placeholder line `# part N of M not sent` goes out instead.
 
 ```yaml
-      on_start_captured:
-        - mqtt.publish:
-            topic: compressor-2/start_trace
-            payload: !lambda 'return trace;'
+      on_trace_part:
+        - homeassistant.event:
+            event: esphome.compressor_trace
+            data:
+              device: compressor-2
+              start: !lambda 'return to_string(start);'
+              part: !lambda 'return to_string(part);'
+              parts: !lambda 'return to_string(parts);'
+              trace: !lambda 'return trace;'
 ```
 
 With `log_trace: true` (default) the trace is also written to the log, 4 lines per loop so the loop never
@@ -116,6 +127,10 @@ start 1 trace: 200,441.1,441.9,442.3,627,628,627,116.7,117.0,117.0,59.85,0,0,4.1
 | `poll_interval` | 50ms | how often the ring buffer is read (max 400ms; the ring holds ~0.5 s) |
 | `live_interval` | 1s | publish interval of the live sensors |
 | `log_trace` | true | write the trace to the log |
+| `event_trace` | false | pass the whole trace to `on_start_captured` as `trace` (only when the heap allows it) |
+| `on_trace_part` | | automation per part of the trace. Variables: `trace`, `part`, `parts`, `start` |
+| `trace_part_lines` | 48 | lines per part (2..200) |
+| `trace_part_interval` | 250ms | time between parts |
 | `frame_rate` | measured | SAMD09 ADC frames per second. Leave out: it is measured against the ESP32 clock over 60 s windows |
 
 Live sensors: `max_current`, `min_voltage`, `min_frequency`, `max_frequency`.
