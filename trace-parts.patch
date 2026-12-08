@@ -1,0 +1,378 @@
+diff --git a/CYCLE_CAPTURE.md b/CYCLE_CAPTURE.md
+index bd5c7f6..d2561c0 100644
+--- a/CYCLE_CAPTURE.md
++++ b/CYCLE_CAPTURE.md
+@@ -77,14 +77,25 @@ sensor:
+               summary: !lambda 'return summary;'
+ ```
+ 
+-`summary` is a JSON string, `trace` a CSV string with one line per cycle (about 25 kB for a 5 s trace).
+-The summary fits easily in a Home Assistant event. For the full trace use MQTT, for example:
++`summary` is a JSON string. `trace` is empty unless `event_trace: true`: the whole CSV trace is about
++25-30 kB, the automation copies it a few times, and on a Vue 2 a failed allocation aborts the ESP32
++(`Reason: Abort` in `operator new`, called from `HomeAssistantServiceCallAction`). With `event_trace: true`
++it is only passed when the largest free heap block is at least 5x its size.
++
++For the full trace use `on_trace_part`: the trace in parts of `trace_part_lines` lines (48 by default,
++about 3.5 kB), one part per `trace_part_interval`. Part 1 starts with the header line. Each part checks
++the heap first; if there is not enough room for 5 s, a placeholder line `# part N of M not sent` goes out instead.
+ 
+ ```yaml
+-      on_start_captured:
+-        - mqtt.publish:
+-            topic: compressor-2/start_trace
+-            payload: !lambda 'return trace;'
++      on_trace_part:
++        - homeassistant.event:
++            event: esphome.compressor_trace
++            data:
++              device: compressor-2
++              start: !lambda 'return to_string(start);'
++              part: !lambda 'return to_string(part);'
++              parts: !lambda 'return to_string(parts);'
++              trace: !lambda 'return trace;'
+ ```
+ 
+ With `log_trace: true` (default) the trace is also written to the log, 4 lines per loop so the loop never
+@@ -116,6 +127,10 @@ start 1 trace: 200,441.1,441.9,442.3,627,628,627,116.7,117.0,117.0,59.85,0,0,4.1
+ | `poll_interval` | 50ms | how often the ring buffer is read (max 400ms; the ring holds ~0.5 s) |
+ | `live_interval` | 1s | publish interval of the live sensors |
+ | `log_trace` | true | write the trace to the log |
++| `event_trace` | false | pass the whole trace to `on_start_captured` as `trace` (only when the heap allows it) |
++| `on_trace_part` | | automation per part of the trace. Variables: `trace`, `part`, `parts`, `start` |
++| `trace_part_lines` | 48 | lines per part (2..200) |
++| `trace_part_interval` | 250ms | time between parts |
+ | `frame_rate` | measured | SAMD09 ADC frames per second. Leave out: it is measured against the ESP32 clock over 60 s windows |
+ 
+ Live sensors: `max_current`, `min_voltage`, `min_frequency`, `max_frequency`.
+diff --git a/esphome/components/emporia_vue/automation.h b/esphome/components/emporia_vue/automation.h
+index 61895dc..6583f64 100644
+--- a/esphome/components/emporia_vue/automation.h
++++ b/esphome/components/emporia_vue/automation.h
+@@ -17,7 +17,8 @@ class EmporiaVueUpdateTrigger : public Trigger<> {
+   }
+ };
+ 
+-// Trigger after a start has been captured. Variables: summary (JSON), trace (CSV, one line per cycle)
++// Trigger after a start has been captured. Variables: summary (JSON), trace (CSV, one line per cycle;
++// empty unless event_trace: true and the heap allows it)
+ class EmporiaVueStartCapturedTrigger : public Trigger<std::string, std::string> {
+  public:
+   explicit EmporiaVueStartCapturedTrigger(CycleCaptureConfig *parent) {
+@@ -26,6 +27,17 @@ class EmporiaVueStartCapturedTrigger : public Trigger<std::string, std::string>
+   }
+ };
+ 
++// Trigger once per part of the trace of a captured start, part 1 first.
++// Variables: trace (CSV lines of this part, part 1 starts with the header line), part (1..parts),
++// parts, start (start number since boot, same as "start" in the summary)
++class EmporiaVueTracePartTrigger : public Trigger<std::string, int, int, int> {
++ public:
++  explicit EmporiaVueTracePartTrigger(CycleCaptureConfig *parent) {
++    parent->add_on_trace_part_callback(
++        [this](std::string trace, int part, int parts, int start) { this->trigger(trace, part, parts, start); });
++  }
++};
++
+ }  // namespace emporia_vue
+ }  // namespace esphome
+ 
+diff --git a/esphome/components/emporia_vue/cycle_capture.h b/esphome/components/emporia_vue/cycle_capture.h
+index 23c5695..a2815d1 100644
+--- a/esphome/components/emporia_vue/cycle_capture.h
++++ b/esphome/components/emporia_vue/cycle_capture.h
+@@ -65,6 +65,31 @@ struct CycleStatus {
+ 
+ CycleStatus parse_cycle_status(const uint8_t *buf, size_t len);
+ 
++// Splitting a trace of `lines` lines (header included) into parts of `per_part` lines, so a part fits
++// in a tight heap. The last part takes the rest; a rest of a single line goes into the part before it.
++inline size_t trace_part_count(size_t lines, size_t per_part) {
++  if (lines == 0)
++    return 0;
++  if (per_part < 2)
++    per_part = 2;
++  size_t parts = (lines + per_part - 1) / per_part;
++  if (parts > 1 && lines - (parts - 1) * per_part < 2)
++    parts--;
++  return parts;
++}
++// Lines [*begin, *end) of part `part` (0-based)
++inline void trace_part_range(size_t lines, size_t per_part, size_t part, size_t *begin, size_t *end) {
++  if (per_part < 2)
++    per_part = 2;
++  const size_t parts = trace_part_count(lines, per_part);
++  *begin = part * per_part;
++  *end = part + 1 >= parts ? lines : *begin + per_part;
++  if (*begin > lines)
++    *begin = lines;
++  if (*end > lines)
++    *end = lines;
++}
++
+ // Scaling from firmware units to A / V. Same constants as the regular 0.5 s sensors.
+ struct CycleScaling {
+   float current_per_raw[3]{0, 0, 0};  // by internal mains index (= SensorReading.current index)
+diff --git a/esphome/components/emporia_vue/emporia_vue.cpp b/esphome/components/emporia_vue/emporia_vue.cpp
+index 58c1785..305ac7d 100644
+--- a/esphome/components/emporia_vue/emporia_vue.cpp
++++ b/esphome/components/emporia_vue/emporia_vue.cpp
+@@ -2,6 +2,8 @@
+ #include "esphome/core/hal.h"
+ #include "esphome/core/log.h"
+ 
++#include <esp_heap_caps.h>
++
+ #include <cmath>
+ #include <cstring>
+ 
+@@ -96,11 +98,13 @@ void EmporiaVueComponent::cycle_capture_poll_() {
+     if (cc->pending_pos_ >= cc->pending_count_) {
+       cc->pending_count_ = 0;
+       cc->pending_pos_ = 0;
+-      if (!cc->analyzer_.capturing())
+-        cc->analyzer_.release_trace();
++      this->cycle_capture_release_trace_if_done_();
+     }
+   }
+ 
++  // and to on_trace_part, one part per interval
++  this->cycle_capture_send_trace_part_(now);
++
+   if (now - cc->last_poll_ < cc->poll_interval_ms_)
+     return;
+   cc->last_poll_ = now;
+@@ -330,15 +334,98 @@ void EmporiaVueComponent::cycle_capture_publish_start_() {
+   pub(cc->start_clipped_sensor_, sm.clipped_mask ? 1.0f : 0.0f);
+   pub(cc->start_count_sensor_, (float) sm.number);
+ 
+-  if (cc->has_start_callback_)
+-    cc->start_callback_.call(cc->analyzer_.summary_json(), cc->analyzer_.trace_csv());
++  if (cc->has_start_callback_) {
++    // The CSV trace is one block of about 72 bytes per cycle (~25-30 kB), and the automation copies it a
++    // few times. A failed allocation aborts the ESP32, so it is only handed over when the heap allows it.
++    std::string trace;
++    if (cc->event_trace_) {
++      const size_t need = cc->analyzer_.trace_line_count() * 72 + 64;
++      const size_t largest = heap_caps_get_largest_free_block(MALLOC_CAP_8BIT);
++      if (largest >= need * 5) {
++        trace = cc->analyzer_.trace_csv();
++      } else {
++        ESP_LOGW(TAG, "Start %u: trace not passed to on_start_captured: it needs %u bytes several times over, the "
++                      "largest free block is %u bytes. Use on_trace_part instead.",
++                 (unsigned) sm.number, (unsigned) need, (unsigned) largest);
++      }
++    }
++    cc->start_callback_.call(cc->analyzer_.summary_json(), trace);
++  }
++  ESP_LOGD(TAG, "Start %u: heap free %u bytes, largest free block %u bytes", (unsigned) sm.number,
++           (unsigned) heap_caps_get_free_size(MALLOC_CAP_8BIT),
++           (unsigned) heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
+   if (cc->log_trace_) {
+     cc->pending_pos_ = 0;
+     cc->pending_count_ = cc->analyzer_.trace_line_count();
+     cc->pending_number_ = sm.number;
+-  } else {
++  }
++  if (cc->has_trace_part_callback_ && cc->analyzer_.trace_line_count() > 0) {
++    if (cc->part_count_ > 0)
++      ESP_LOGW(TAG, "Start %u: parts %u..%u of the trace of start %u were not sent yet and are dropped",
++               (unsigned) sm.number, (unsigned) cc->part_next_ + 1, (unsigned) cc->part_count_,
++               (unsigned) cc->part_start_number_);
++    cc->part_total_lines_ = cc->analyzer_.trace_line_count();
++    cc->part_count_ = trace_part_count(cc->part_total_lines_, cc->part_lines_);
++    cc->part_next_ = 0;
++    cc->part_start_number_ = sm.number;
++    cc->part_last_ms_ = millis() - cc->part_interval_ms_;  // first part in the next loop
++    cc->part_wait_since_ = 0;
++  }
++  this->cycle_capture_release_trace_if_done_();
++}
++
++void EmporiaVueComponent::cycle_capture_release_trace_if_done_() {
++  auto *cc = this->cycle_capture_;
++  if (cc->pending_count_ == 0 && cc->part_count_ == 0 && !cc->analyzer_.capturing())
+     cc->analyzer_.release_trace();
++}
++
++void EmporiaVueComponent::cycle_capture_send_trace_part_(uint32_t now) {
++  auto *cc = this->cycle_capture_;
++  if (cc->part_count_ == 0 || now - cc->part_last_ms_ < cc->part_interval_ms_)
++    return;
++  size_t begin, end;
++  trace_part_range(cc->part_total_lines_, cc->part_lines_, cc->part_next_, &begin, &end);
++  const unsigned part = cc->part_next_ + 1;
++  const unsigned parts = cc->part_count_;
++
++  // Same rule as event_trace: the automation copies the text a few times, and a failed allocation
++  // aborts the ESP32. Wait up to 5 s for memory, then send a placeholder line instead.
++  std::string text;
++  const size_t need = (end - begin) * 72 + 64;
++  const size_t largest = heap_caps_get_largest_free_block(MALLOC_CAP_8BIT);
++  if (largest < need * 5) {
++    if (cc->part_wait_since_ == 0)
++      cc->part_wait_since_ = now | 1;
++    if (now - cc->part_wait_since_ < 5000)
++      return;
++    ESP_LOGW(TAG, "Start %u: trace part %u of %u not sent, it needs %u bytes several times over and the largest free "
++                  "block is %u bytes",
++             (unsigned) cc->part_start_number_, part, parts, (unsigned) need, (unsigned) largest);
++    char buf[80];
++    snprintf(buf, sizeof(buf), "# part %u of %u not sent: not enough free memory", part, parts);
++    text = buf;
++  } else {
++    text.reserve(need);
++    for (size_t k = begin; k < end; k++) {
++      if (k > begin)
++        text += '\n';
++      text += cc->analyzer_.trace_line(k);
++    }
++  }
++  cc->part_wait_since_ = 0;
++  cc->part_last_ms_ = now;
++  cc->part_next_++;
++  const uint32_t start = cc->part_start_number_;
++  if (cc->part_next_ >= cc->part_count_) {
++    cc->part_count_ = 0;
++    cc->part_next_ = 0;
++    ESP_LOGD(TAG, "Start %u: trace sent in %u parts", (unsigned) start, parts);
+   }
++  cc->trace_part_callback_.call(text, (int) part, (int) parts, (int) start);
++  text.clear();
++  text.shrink_to_fit();
++  this->cycle_capture_release_trace_if_done_();
+ }
+ 
+ void EmporiaVueComponent::update() {
+diff --git a/esphome/components/emporia_vue/emporia_vue.h b/esphome/components/emporia_vue/emporia_vue.h
+index 2a6988b..8f8fff4 100644
+--- a/esphome/components/emporia_vue/emporia_vue.h
++++ b/esphome/components/emporia_vue/emporia_vue.h
+@@ -61,6 +61,8 @@ class EmporiaVueComponent : public PollingComponent, public i2c::I2CDevice {
+  protected:
+   void cycle_capture_poll_();
+   void cycle_capture_publish_start_();
++  void cycle_capture_send_trace_part_(uint32_t now);
++  void cycle_capture_release_trace_if_done_();
+   float cycle_capture_us_per_cpu_cycle_() const;
+ 
+   uint8_t last_sequence_num_ = 0;
+@@ -164,6 +166,11 @@ class CycleCaptureConfig {
+   void set_aux_current_multiplier(float m) { this->aux_multiplier_ = m; }
+   void set_aux_input(uint8_t index, uint8_t port) { this->aux_port_[index] = port; }
+   void set_log_trace(bool log_trace) { this->log_trace_ = log_trace; }
++  // Pass the whole CSV trace to on_start_captured (only when the heap allows it). Off: `trace` is empty.
++  void set_event_trace(bool event_trace) { this->event_trace_ = event_trace; }
++  // on_trace_part: the trace in parts of this many lines, one part per interval
++  void set_trace_part_lines(uint32_t n) { this->part_lines_ = n < 2 ? 2 : n; }
++  void set_trace_part_interval(uint32_t ms) { this->part_interval_ms_ = ms; }
+   // Fixed SAMD09 ADC frame rate. Default 0 = measure it against the ESP32 clock.
+   void set_frame_rate(float fr) { this->fixed_frame_rate_ = fr; }
+ 
+@@ -190,6 +197,10 @@ class CycleCaptureConfig {
+     this->start_callback_.add(std::move(callback));
+     this->has_start_callback_ = true;
+   }
++  void add_on_trace_part_callback(std::function<void(std::string, int, int, int)> &&callback) {
++    this->trace_part_callback_.add(std::move(callback));
++    this->has_trace_part_callback_ = true;
++  }
+ 
+  protected:
+   friend class EmporiaVueComponent;
+@@ -222,6 +233,18 @@ class CycleCaptureConfig {
+ 
+   CallbackManager<void(std::string, std::string)> start_callback_;
+   bool has_start_callback_{false};
++  bool event_trace_{false};
++  CallbackManager<void(std::string, int, int, int)> trace_part_callback_;
++  bool has_trace_part_callback_{false};
++  uint32_t part_lines_{48};
++  uint32_t part_interval_ms_{250};
++  // trace parts still to send (part_count_ 0 = nothing pending)
++  uint32_t part_next_{0};  // 0-based
++  uint32_t part_count_{0};
++  uint32_t part_total_lines_{0};
++  uint32_t part_start_number_{0};
++  uint32_t part_last_ms_{0};
++  uint32_t part_wait_since_{0};  // 0 = not waiting for memory
+ 
+   // runtime state
+   bool initialized_{false};
+diff --git a/esphome/components/emporia_vue/sensor.py b/esphome/components/emporia_vue/sensor.py
+index 6956436..67fc56b 100644
+--- a/esphome/components/emporia_vue/sensor.py
++++ b/esphome/components/emporia_vue/sensor.py
+@@ -49,6 +49,10 @@ CONF_AUX_CURRENT_MULTIPLIER = "aux_current_multiplier"
+ CONF_AUX_INPUTS = "aux_inputs"
+ CONF_LOG_TRACE = "log_trace"
+ CONF_ON_START_CAPTURED = "on_start_captured"
++CONF_EVENT_TRACE = "event_trace"
++CONF_ON_TRACE_PART = "on_trace_part"
++CONF_TRACE_PART_LINES = "trace_part_lines"
++CONF_TRACE_PART_INTERVAL = "trace_part_interval"
+ CONF_FRAME_RATE = "frame_rate"
+ 
+ CODEOWNERS = ["@flaviut", "@Maelstrom96", "@krconv"]
+@@ -72,6 +76,10 @@ EmporiaVueStartCapturedTrigger = emporia_vue_ns.class_(
+     "EmporiaVueStartCapturedTrigger",
+     automation.Trigger.template(cg.std_string, cg.std_string),
+ )
++EmporiaVueTracePartTrigger = emporia_vue_ns.class_(
++    "EmporiaVueTracePartTrigger",
++    automation.Trigger.template(cg.std_string, cg.int_, cg.int_, cg.int_),
++)
+ 
+ 
+ PhaseInputWire = emporia_vue_ns.enum("PhaseInputWire")
+@@ -292,6 +300,23 @@ CYCLE_CAPTURE_SCHEMA = cv.Schema(
+             cv.ensure_list(cv.int_range(min=1, max=16)), cv.Length(max=2)
+         ),
+         cv.Optional(CONF_LOG_TRACE, default=True): cv.boolean,
++        # Pass the CSV trace (about 25-30 kB) to on_start_captured as `trace`. Off: `trace` is empty.
++        # The automation copies it a few times, so it is only handed over when the heap allows it;
++        # a failed allocation aborts the ESP32. Use on_trace_part instead.
++        cv.Optional(CONF_EVENT_TRACE, default=False): cv.boolean,
++        # The trace in parts small enough for the heap, one part per interval.
++        # Variables: trace (CSV lines, part 1 starts with the header), part, parts, start
++        cv.Optional(CONF_ON_TRACE_PART): automation.validate_automation(
++            {
++                cv.GenerateID(CONF_TRIGGER_ID): cv.declare_id(
++                    EmporiaVueTracePartTrigger
++                ),
++            }
++        ),
++        cv.Optional(CONF_TRACE_PART_LINES, default=48): cv.int_range(min=2, max=200),
++        cv.Optional(
++            CONF_TRACE_PART_INTERVAL, default="250ms"
++        ): cv.positive_time_period_milliseconds,
+         # SAMD09 ADC frames per second. Leave out to measure it against the ESP32 clock.
+         cv.Optional(CONF_FRAME_RATE): cv.float_range(min=20000, max=32000),
+         cv.Optional(CONF_ON_START_CAPTURED): automation.validate_automation(
+@@ -399,6 +424,9 @@ async def to_code(config):
+             # input "1".."16" is index 3..18 in the SAMD09 packet
+             cg.add(cc.set_aux_input(i, aux + 2))
+         cg.add(cc.set_log_trace(cc_conf[CONF_LOG_TRACE]))
++        cg.add(cc.set_event_trace(cc_conf[CONF_EVENT_TRACE]))
++        cg.add(cc.set_trace_part_lines(cc_conf[CONF_TRACE_PART_LINES]))
++        cg.add(cc.set_trace_part_interval(cc_conf[CONF_TRACE_PART_INTERVAL]))
+         if CONF_FRAME_RATE in cc_conf:
+             cg.add(cc.set_frame_rate(cc_conf[CONF_FRAME_RATE]))
+         for key, (setter, _) in CYCLE_CAPTURE_SENSORS.items():
+@@ -412,4 +440,16 @@ async def to_code(config):
+                 [(cg.std_string, "summary"), (cg.std_string, "trace")],
+                 trigger_conf,
+             )
++        for trigger_conf in cc_conf.get(CONF_ON_TRACE_PART, []):
++            trigger = cg.new_Pvariable(trigger_conf[CONF_TRIGGER_ID], cc)
++            await automation.build_automation(
++                trigger,
++                [
++                    (cg.std_string, "trace"),
++                    (cg.int_, "part"),
++                    (cg.int_, "parts"),
++                    (cg.int_, "start"),
++                ],
++                trigger_conf,
++            )
+         cg.add(var.set_cycle_capture(cc))
